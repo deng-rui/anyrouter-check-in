@@ -388,19 +388,9 @@ def _extract_user_profile(payload: object) -> dict | None:
 
 
 async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
-	url = page.url.lower()
-	if CONSOLE_PATH in url:
-		return True
-	if '/login' in url or '/signin' in url or '/sign-in' in url:
-		return False
-
-	try:
-		if await page.locator('.semi-card button:has(.semi-icon-mail)').first.is_visible():
-			return False
-	except Exception:  # nosec B110
-		pass
-	return False
+	"""仅用控制台路由判断是否跳过表单，账号身份仍需服务端核验。"""
+	path = urlsplit(page.url).path.lower()
+	return any(path == root or path.startswith(f'{root}/') for root in (CONSOLE_PATH, '/dashboard'))
 
 
 async def verify_browser_login(
@@ -758,9 +748,21 @@ async def login_with_email_form(
 		raise RuntimeError(f'Password login failed: HTTP {response.status}')
 	payload = await response.json()
 	if not isinstance(payload, dict) or payload.get('success') is not True:
-		message = payload.get('message', 'Invalid login response') if isinstance(payload, dict) else 'Invalid login response'
+		message = (
+			payload.get('message', 'Invalid login response') if isinstance(payload, dict) else 'Invalid login response'
+		)
 		raise RuntimeError(f'Password login failed: {message}')
+	data = payload.get('data')
+	if isinstance(data, dict) and (data.get('require_verification') is True or data.get('require_2fa') is True):
+		raise RuntimeError('Password login requires additional verification on the provider sign-in page')
 	profile = _extract_user_profile(payload)
+	if profile is None and isinstance(data, dict) and data.get('token_type') == 'Bearer':
+		# 新版将用户与会话凭据分开返回，只把用户资料交给身份核验。
+		user = data.get('user')
+		token = data.get('access_token')
+		if not (isinstance(user, dict) and user.get('id') and isinstance(token, str) and token):
+			raise RuntimeError('Password login returned an incomplete session')
+		return user
 	if not profile:
-		raise RuntimeError('Password login returned no user profile; additional verification may be required')
+		raise RuntimeError('Password login returned no user profile')
 	return profile
