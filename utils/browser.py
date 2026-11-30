@@ -17,7 +17,7 @@ from utils.popups import dismiss_popups, setup_popup_guard
 from utils.proxy import get_playwright_proxy
 
 if TYPE_CHECKING:
-	from playwright.async_api import BrowserContext, Locator, Page
+	from playwright.async_api import BrowserContext, Locator, Page, Response
 
 EMAIL_LOGIN_BUTTON_NAMES = (
 	re.compile(r'邮箱或用户名'),
@@ -743,7 +743,11 @@ async def login_with_email_form(
 		timeout=timeout_ms,
 	) as pending_response:
 		await submit_login_form(page, timeout_ms)
-	response = await pending_response.value
+	return await password_login_profile(await pending_response.value)
+
+
+async def password_login_profile(response: Response) -> dict:
+	"""只返回经登录响应确认的用户资料，额外验证交给站点处理。"""
 	if response.status != 200:
 		raise RuntimeError(f'Password login failed: HTTP {response.status}')
 	payload = await response.json()

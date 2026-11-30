@@ -80,12 +80,14 @@
 
 **字段说明**：
 
-- `email` + `password`：浏览器登录方式，`email` 字段保存登录名，可填写用户名或邮箱；登录成功后自动获取 cookies 与用户标识
+- `email` + `password`：使用浏览器登录并核验账号身份，`email` 字段可填写用户名或邮箱
 - `github_session` / `linuxdo_session`：AgentRouter 的可选 OAuth 重登录方式，分别填写 GitHub 的 `user_session` 或 LinuxDo Connect 的 `_forum_session`；密码登录优先
 - `cookies`：兼容旧版的 session cookies 登录方式
 - `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；密码或 OAuth 登录可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
+
+AnyRouter 官网使用密码登录时，脚本在同一浏览器会话中打开个人资料页，核对账号和余额，点击签到并读取当天的签到记录。已签到的账号会跳过提交。站点要求额外验证时，脚本会报告失败并保留站点提示。开启 `persist_profile` 时，每个登录名使用独立的浏览器目录。
 
 AgentRouter 的奖励由真实登录触发，查询余额不会完成签到。只配置 AgentRouter 的静态 session cookies 会报告未触发重登录；请使用用户名/邮箱密码或 OAuth 会话。
 
@@ -387,6 +389,9 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 # 安装所有依赖
 uv sync --dev
 
+# AnyRouter 官网密码登录可使用 Playwright Chromium。系统已有 Edge（Windows）或 Chrome（Linux/macOS）时可跳过此步
+uv run playwright install chromium
+
 # 安装 CloakBrowser 浏览器
 uv run python -m cloakbrowser install
 # 如需使用本地浏览器，可设置 CLOAKBROWSER_BINARY_PATH=/path/to/browser
@@ -407,8 +412,8 @@ uv run checkin.py
 ```bash
 uv sync --dev
 
-# 浏览器相关测试或本地登录可安装 CloakBrowser，或设置 CLOAKBROWSER_BINARY_PATH 指向本地浏览器
-uv run python -m cloakbrowser install
+# 官网登录集成测试使用本地模拟站点和普通浏览器
+uv run playwright install chromium
 
 # 运行测试
 uv run pytest tests/

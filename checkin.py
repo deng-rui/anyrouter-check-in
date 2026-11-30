@@ -19,7 +19,9 @@ if hasattr(sys.stderr, 'reconfigure'):
 import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
+from playwright.async_api import Error as PlaywrightError
 
+from utils.anyrouter_profile import click_checkin, profile_session, read_profile
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -34,7 +36,7 @@ from utils.browser import (
 	verify_browser_login,
 	wait_for_waf_ready,
 )
-from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.config import AccountConfig, AppConfig, ProviderConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
 from utils.headers import get_browser_headers
 from utils.notify import notify
@@ -432,6 +434,38 @@ def build_check_in_detail(name: str, success: bool, before: dict | None, after: 
 	return detail
 
 
+async def check_in_anyrouter_profile(account: AccountConfig, provider: ProviderConfig, account_name: str):
+	"""官网前端负责会话续期与请求认证，签到前后各自核验账号和余额。"""
+	assert account.email is not None and account.password is not None
+	before = None
+	stage = '官网登录'
+	try:
+		async with profile_session(provider, account.email, account.password, account_name) as page:
+			api_user = str(account.api_user) if account.api_user is not None else None
+			stage = '核验账号、余额及今日签到状态'
+			user, checked = await read_profile(page, provider, account.email, api_user)
+			before = user_info_from_profile(user)
+			if not before['success']:
+				raise RuntimeError(before['error'])
+			if checked:
+				return True, before, {**before, 'check_in_status': '今日已签到'}
+			stage = '提交官网签到'
+			await click_checkin(page, provider)
+			stage = '核验签到后的账号、余额及记录'
+			updated, checked = await read_profile(page, provider, account.email, str(user['id']))
+			after = user_info_from_profile(updated)
+			if not checked or not after['success']:
+				raise RuntimeError(after.get('error', '官网未确认今日签到'))
+			return True, before, {**after, 'check_in_status': '签到成功'}
+	except PlaywrightError as exc:
+		# Playwright 的操作日志可能包含表单输入，不将原异常写入日志和通知。
+		error = f'{stage}失败（{type(exc).__name__}），请检查官网页面及验证提示'
+	except (OSError, RuntimeError, ValueError, TypeError) as exc:
+		error = f'{stage}失败：{exc}'
+	print(f'[FAILED] {account_name}: {error}')
+	return False, before, {'success': False, 'error': error}
+
+
 async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
@@ -452,6 +486,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	if account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting username/email and password login (priority)...')
 		assert account.email is not None and account.password is not None
+		if provider_config.uses_anyrouter_profile():
+			return await check_in_anyrouter_profile(account, provider_config, account_name)
 		login_result = await login_with_credentials(
 			account_name,
 			provider_config,

@@ -1,0 +1,271 @@
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from typing import TypedDict
+from urllib.parse import urlsplit
+
+import pytest
+
+from checkin import check_in_account
+from utils import config
+from utils.config import AccountConfig, AppConfig
+
+
+class SiteState(TypedDict):
+	checked: bool | None
+	login_challenge: bool
+	self_status: int
+	record_submission: bool
+	logins: int
+	posts: int
+	profile_ids: list[int]
+	auth: list[str | None]
+	error: str | None
+
+
+LOGIN = """<form><input name="username"><input name="password" type="password">
+<button type="submit">Login</button></form><script>
+document.forms[0].onsubmit = async (e) => {
+  e.preventDefault();
+  const r = await fetch('/api/user/login', {method: 'POST', body: new URLSearchParams(new FormData(e.target))});
+  const {data} = await r.json();
+  if (!data?.access_token) return;
+  location.assign('/dashboard');
+};
+</script>"""
+
+PROFILE = """<button hidden>立即签到</button><script type="module">
+const session = await (await fetch('/fixture/session')).json();
+const headers = {Authorization: 'Bearer ' + session.access_token};
+fetch('/api/user/self', {headers});
+fetch('/api/user/checkin?month=2026-11', {headers}).then(r => r.json()).then(r => {
+  if (!r.data) return;
+  const button = document.querySelector('button');
+  button.hidden = false;
+  button.disabled = r.data.stats.checked_in_today;
+  button.onclick = () => fetch('/api/user/checkin', {method: 'POST', headers});
+});
+</script>"""
+
+
+@pytest.fixture
+def local_site(monkeypatch):
+	state: SiteState = {
+		'checked': False,
+		'login_challenge': False,
+		'self_status': 200,
+		'record_submission': True,
+		'logins': 0,
+		'posts': 0,
+		'profile_ids': [42, 42],
+		'auth': [],
+		'error': None,
+	}
+
+	def unexpected_client(*args, **kwargs):
+		raise AssertionError('Official password login left the browser session')
+
+	monkeypatch.setattr('checkin.login_with_credentials', unexpected_client)
+	monkeypatch.setattr('checkin.run_check_in_requests', unexpected_client)
+
+	class Site(BaseHTTPRequestHandler):
+		def log_message(self, *args):
+			pass
+
+		def reply(self, content, status=200, headers=None):
+			is_html = isinstance(content, str)
+			body = (content if is_html else json.dumps(content)).encode()
+			self.send_response(status)
+			self.send_header('Content-Type', ('text/html' if is_html else 'application/json') + '; charset=utf-8')
+			self.send_header('Content-Length', str(len(body)))
+			for name, value in (headers or {}).items():
+				self.send_header(name, value)
+			self.end_headers()
+			self.wfile.write(body)
+
+		def do_GET(self):
+			path = urlsplit(self.path).path
+			has_session = self.headers.get('Cookie') == 'fixture_session=active'
+			if path in ('/login', '/sign-in'):
+				if has_session:
+					return self.reply('', 302, {'Location': '/dashboard'})
+				return self.reply(LOGIN)
+			if path == '/fixture/session':
+				return self.reply({'access_token': 'fixture'}) if has_session else self.reply({}, 401)
+			if path == '/dashboard':
+				return self.reply('<main>Dashboard</main>')
+			if path == '/profile':
+				return self.reply(PROFILE)
+			if path in ('/api/user/self', '/api/user/checkin'):
+				state['auth'].append(self.headers.get('Authorization'))
+				if self.headers.get('Authorization') != 'Bearer fixture':
+					return self.reply({'success': False}, 401)
+				if path == '/api/user/self':
+					if state['self_status'] != 200:
+						return self.reply({'success': False}, state['self_status'])
+					user_id = state['profile_ids'].pop(0)
+					return self.reply(
+						{
+							'success': True,
+							'data': {
+								'id': user_id,
+								'email': 'sample@example.invalid' if user_id == 42 else 'other@example.invalid',
+								'quota': 1000000 if state['checked'] else 500000,
+								'used_quota': 0,
+							},
+						}
+					)
+				return self.reply({'success': True, 'data': {'stats': {'checked_in_today': state['checked']}}})
+			self.reply({}, 404)
+
+		def do_POST(self):
+			path = urlsplit(self.path).path
+			if path == '/api/user/login':
+				state['logins'] += 1
+				body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+				if body != b'username=sample%40example.invalid&password=example':
+					return self.reply({'success': False}, 401)
+				if state['login_challenge']:
+					return self.reply({'success': True, 'data': {'require_verification': True}})
+				return self.reply(
+					{
+						'success': True,
+						'data': {
+							'user': {'id': 42},
+							'token_type': 'Bearer',
+							'access_token': 'fixture',
+						},
+					},
+					headers={'Set-Cookie': 'fixture_session=active; Path=/; HttpOnly; SameSite=Strict; Max-Age=600'},
+				)
+			if path == '/api/user/checkin':
+				state['posts'] += 1
+				state['auth'].append(self.headers.get('Authorization'))
+				if self.headers.get('Authorization') != 'Bearer fixture':
+					return self.reply({'success': False}, 401)
+				if state['error']:
+					return self.reply({'success': False, 'message': state['error']})
+				state['checked'] = state['record_submission']
+				return self.reply({'success': True, 'data': {'quota_awarded': 500000}})
+			self.reply({}, 404)
+
+	server = ThreadingHTTPServer(('127.0.0.1', 0), Site)
+	thread = Thread(target=server.serve_forever, daemon=True)
+	thread.start()
+	origin = f'http://127.0.0.1:{server.server_port}'
+	monkeypatch.setattr(config, 'ANYROUTER_ORIGIN', origin)
+	monkeypatch.setenv('PROVIDERS', json.dumps({'anyrouter': {'domain': origin, 'persist_profile': False}}))
+	monkeypatch.setenv('CHECKIN_WAIT_TIMEOUT_MS', '5000')
+	monkeypatch.setenv('CHECKIN_HEADLESS', 'true')
+	monkeypatch.setenv('DEBUG_MODE', 'false')
+	try:
+		yield state
+	finally:
+		server.shutdown()
+		thread.join()
+		server.server_close()
+
+
+async def run_account(login='sample@example.invalid', api_user=None):
+	account = AccountConfig(cookies=None, email=login, password='example', api_user=api_user, name='测试账号')
+	return await check_in_account(account, 0, AppConfig.load_from_env())
+
+
+async def test_checkin_uses_one_authenticated_web_session(local_site):
+	success, before, after = await run_account()
+	assert success
+	assert (1.0, 2.0, '签到成功') == (before['quota'], after['quota'], after['check_in_status'])
+	assert (1, 1) == (local_site['logins'], local_site['posts'])
+	assert set(local_site['auth']) == {'Bearer fixture'}
+
+
+async def test_already_checked_in_does_not_submit(local_site):
+	local_site['checked'] = True
+	success, before, after = await run_account()
+	assert success and after['check_in_status'] == '今日已签到'
+	assert before['quota'] == after['quota']
+	assert 0 == local_site['posts']
+
+
+@pytest.mark.parametrize('configured_id', [None, '99'])
+async def test_mismatched_profile_cannot_check_in(local_site, configured_id):
+	local_site['profile_ids'] = [99]
+	success, _, detail = await run_account(api_user=configured_id)
+	assert not success and '账号' in detail['error']
+	assert 0 == local_site['posts']
+
+
+async def test_additional_verification_stops_after_one_submission(local_site):
+	local_site['error'] = 'Additional verification required'
+	success, before, detail = await run_account()
+	assert not success and before['quota'] == 1.0
+	assert 'Additional verification required' in detail['error']
+	assert 1 == local_site['posts']
+
+
+async def test_password_challenge_prevents_profile_access(local_site, monkeypatch):
+	local_site['login_challenge'] = True
+	monkeypatch.setenv('CHECKIN_WAIT_TIMEOUT_MS', '3000')
+	success, _, detail = await run_account()
+	assert not success and 'requires additional verification' in detail['error']
+	assert ([], 0) == (local_site['auth'], local_site['posts'])
+
+
+async def test_unauthorized_profile_stops_before_submission(local_site):
+	local_site['self_status'] = 401
+	success, _, detail = await run_account()
+	assert not success and 'HTTP 401' in detail['error']
+	assert 0 == local_site['posts']
+
+
+async def test_post_checkin_profile_must_be_same_user(local_site):
+	local_site['profile_ids'] = [42, 99]
+	success, before, detail = await run_account()
+	assert not success and before['quota'] == 1.0
+	assert '账号' in detail['error']
+	assert 1 == local_site['posts']
+
+
+async def test_unconfirmed_checkin_is_not_reported_as_success(local_site):
+	local_site['record_submission'] = False
+	success, _, detail = await run_account()
+	assert not success and '未确认' in detail['error']
+	assert 1 == local_site['posts']
+
+
+async def test_missing_daily_state_prevents_submission(local_site):
+	local_site['checked'] = None
+	success, _, detail = await run_account()
+	assert not success and '签到状态' in detail['error']
+	assert 0 == local_site['posts']
+
+
+async def test_persistent_login_is_reused_only_for_same_account(local_site, monkeypatch, tmp_path):
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	monkeypatch.setenv(
+		'PROVIDERS', json.dumps({'anyrouter': {'domain': config.ANYROUTER_ORIGIN, 'persist_profile': True}})
+	)
+	local_site['profile_ids'] = [42, 42, 42]
+	assert (await run_account())[0]
+	success, _, after = await run_account()
+	assert success and after['check_in_status'] == '今日已签到'
+	assert (1, 1) == (local_site['logins'], local_site['posts'])
+	# 两个配置复用显示名称，第二个登录名仍须向站点独立认证。
+	assert not (await run_account('other@example.invalid'))[0]
+	assert (2, 1) == (local_site['logins'], local_site['posts'])
+
+
+@pytest.mark.parametrize(
+	'override',
+	[
+		{'domain': 'https://custom.example.org'},
+		{'login_path': '/custom-login'},
+		{'user_info_path': '/custom-self'},
+		{'sign_in_path': None},
+		{'sign_in_path': '/custom-checkin'},
+		{'api_user_key': 'custom-user'},
+	],
+)
+def test_custom_provider_options_keep_configured_api_flow(monkeypatch, override):
+	monkeypatch.setenv('PROVIDERS', json.dumps({'anyrouter': {'domain': config.ANYROUTER_ORIGIN, **override}}))
+	assert not AppConfig.load_from_env().providers['anyrouter'].uses_anyrouter_profile()

@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Literal
 
+ANYROUTER_ORIGIN = 'https://anyrouter.top'
+
 
 @dataclass
 class ProviderConfig:
@@ -71,6 +73,17 @@ class ProviderConfig:
 		"""判断是否需要手动调用签到接口"""
 		return self.sign_in_path is not None
 
+	def uses_anyrouter_profile(self) -> bool:
+		"""只有官网的标准端点由新版个人资料页接管，自定义服务继续遵循其配置。"""
+		return (
+			self.name == 'anyrouter'
+			and self.domain.rstrip('/') == ANYROUTER_ORIGIN
+			and self.login_path in ('/login', '/sign-in')
+			and self.user_info_path == '/api/user/self'
+			and self.sign_in_path in ('/api/user/sign_in', '/api/user/checkin')
+			and self.api_user_key == 'new-api-user'
+		)
+
 
 @dataclass
 class AppConfig:
@@ -84,7 +97,7 @@ class AppConfig:
 		providers = {
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
-				domain='https://anyrouter.top',
+				domain=ANYROUTER_ORIGIN,
 				login_path='/login',
 				sign_in_path='/api/user/sign_in',
 				user_info_path='/api/user/self',
