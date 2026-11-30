@@ -30,23 +30,13 @@
 
 ### 2. 获取账号信息
 
-对于每个需要签到的账号，你需要获取：(可借助 [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/))
+AnyRouter 官网可以配置登录名和密码，脚本会登录并在 `/profile` 点击签到。也可配置 `cookies.authorization` 和 `api_user`，使用 NewAPI 的签到接口。
 
-1. **Cookies**: 用于身份验证
-2. **API User**: 用于请求头的 new-api-user 参数（自己配置其它平台时该值需要注意匹配）
+#### 获取 AnyRouter 的 Authorization 和 API User
 
-#### 获取 Cookies：
-
-1. 打开浏览器，访问 https://anyrouter.top/
-2. 登录你的账户
-3. 打开开发者工具 (F12)
-4. 切换到 "Application" 或 "存储" 选项卡
-5. 找到 "Cookies" 选项
-6. 复制所有 cookies
-
-#### 获取 API User：
-
-按照下方图片教程操作获得。
+1. 登录 [AnyRouter 官网](https://anyrouter.top/)，打开 `/profile`。
+2. 在开发者工具的 **Network** 面板中查看 `/api/user/self` 的请求头，获取 `Authorization`。`cookies.authorization` 接受裸令牌或带 `Bearer ` 前缀的值。
+3. 配置 `api_user`。用 `/api/user/self` 响应中 `data.id` 的值，也可用请求头里的 `New-Api-User`（若站点发送该请求头）。
 
 ### 3. 设置 GitHub Environment Secret
 
@@ -82,8 +72,8 @@
 
 - `email` + `password`：使用浏览器登录并核验账号身份，`email` 字段可填写用户名或邮箱
 - `github_session` / `linuxdo_session`：AgentRouter 的可选 OAuth 重登录方式，分别填写 GitHub 的 `user_session` 或 LinuxDo Connect 的 `_forum_session`；密码登录优先
-- `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；密码或 OAuth 登录可省略
+- `cookies.authorization` 用于 AnyRouter 官网的 Bearer 认证。自定义旧版服务商可按站点配置 `cookies.session`。
+- `api_user` 用于核对 Bearer 令牌所属的账号，也用于兼容旧版服务商的请求头。密码或 OAuth 登录可省略。
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -124,16 +114,6 @@ AgentRouter 的签到前余额需要有效旧会话才能查询；未提供或�
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
 
-如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
-
-通过 F12 工具，切到 Application 面板，拿到 session 的值，最好重新登录下，该值 1 个月有效期，但有可能提前失效，失效后报 401 错误，到时请再重新获取。
-
-![获取 cookies](./assets/request-session.png)
-
-通过 F12 工具，切到 Network 面板，可以过滤下，只要 Fetch/XHR，找到带 `New-Api-User`，这个值正常是 5 位数，如果是负数或者个位数，正常是未登录。
-
-![获取 api_user](./assets/request-api-user.png)
-
 ### 5. 启用 GitHub Actions
 
 1. 在你的仓库中，点击 "Actions" 选项卡
@@ -158,31 +138,27 @@ AgentRouter 的签到前余额需要有效旧会话才能查询；未提供或�
 
 ## 注意事项
 
-- 请确保每个账号的 cookies 和 API User 都是正确的
+- 使用 Bearer 认证时，请确保 `api_user` 与令牌所属账号一致。
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
-- 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- AnyRouter Bearer 认证返回 HTTP 401 时，请重新登录官网并更新 `cookies.authorization`。
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
 
-### 基础配置（向后兼容）
+### AnyRouter Bearer 配置
 
 假设你有两个账号需要签到，不指定 provider 时默认使用 anyrouter：
 
 ```json
 [
   {
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "cookies": {"authorization": "your_first_token"},
+    "api_user": "12345"
   },
   {
-    "cookies": {
-      "session": "xyz789session"
-    },
-    "api_user": "user456"
+    "cookies": {"authorization": "Bearer your_second_token"},
+    "api_user": "23456"
   }
 ]
 ```
@@ -196,10 +172,8 @@ AgentRouter 的签到前余额需要有效旧会话才能查询；未提供或�
   {
     "name": "AnyRouter 主账号",
     "provider": "anyrouter",
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "cookies": {"authorization": "your_token"},
+    "api_user": "12345"
   },
   {
     "name": "AgentRouter 备用",
@@ -287,9 +261,7 @@ AgentRouter 的签到前余额需要有效旧会话才能查询；未提供或�
 
 **内置配置说明**：
 
-- `anyrouter`：
-  - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+- `anyrouter` 官网支持密码登录后在 `/profile` 点击签到，也支持使用 Bearer 令牌调用 `/api/user/checkin`。
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（用户名/邮箱密码或 OAuth 真实重登录触发奖励）
@@ -376,7 +348,7 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 如果签到失败，请检查：
 
 1. 账号配置格式是否正确
-2. cookies 是否过期
+2. Bearer 令牌或旧版 Cookie 是否过期
 3. API User 是否正确
 4. 网站是否更改了签到接口
 5. 查看 Actions 运行日志获取详细错误信息

@@ -1,4 +1,4 @@
-"""通过 AnyRouter 官网页面完成密码登录和每日签到。"""
+"""处理 AnyRouter 新版个人资料与签到。"""
 
 import hashlib
 import os
@@ -6,10 +6,11 @@ import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlsplit
 
+from playwright.async_api import APIRequestContext, APIResponse, Page, ProxySettings, Response, async_playwright
 from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import Page, Response, async_playwright
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from utils.browser import load_browser_login_settings, password_login_profile, save_login_screenshot
@@ -21,6 +22,13 @@ CHECKIN_BUTTON = re.compile(
 	r'^(立即签到|立即簽到|Check in now|今すぐチェックイン|Điểm danh ngay|Войдите сейчас|Se connecter maintenant)$',
 	re.IGNORECASE,
 )
+BEARER_TOKEN = re.compile(r'(?:Bearer[ \t]+)?([A-Za-z0-9._~+/-]+=*)', re.IGNORECASE)
+
+
+def bearer_authorization(value: object) -> str:
+	if not isinstance(value, str) or not (match := BEARER_TOKEN.fullmatch(value.strip(' \t'))):
+		raise RuntimeError('请配置 cookies.authorization（裸令牌或 Bearer 令牌）')
+	return f'Bearer {match[1]}'
 
 
 def _response_for(url: str, method: str) -> Callable[[Response], bool]:
@@ -28,7 +36,7 @@ def _response_for(url: str, method: str) -> Callable[[Response], bool]:
 	return lambda response: response.url.partition('?')[0] == url and response.request.method == method
 
 
-async def _success_data(response: Response) -> dict:
+async def _success_data(response: Response | APIResponse) -> dict:
 	path = urlsplit(response.url).path
 	if not response.ok:
 		raise RuntimeError(f'{path} 返回 HTTP {response.status}')
@@ -107,6 +115,30 @@ async def profile_session(
 			await context.close()
 
 
+def _verify_user(user: dict, expected_id: str | None, login: str | None = None) -> None:
+	user_id = user.get('id')
+	if not user_id or (expected_id is not None and str(user_id) != expected_id):
+		raise RuntimeError('个人资料中的账号 ID 不符')
+	if login is None:
+		return
+	identifiers = {
+		name.strip().casefold()
+		for name in (user.get('username'), user.get('email'))
+		if isinstance(name, str) and name.strip()
+	}
+	# 站点返回了登录名时，即使配置的 ID 与缓存一致，也须核对当前账号。
+	if (identifiers or expected_id is None) and login.strip().casefold() not in identifiers:
+		raise RuntimeError('个人资料与配置的登录账号不符')
+
+
+async def _read_checkin_state(response: Response | APIResponse) -> bool:
+	state = await _success_data(response)
+	stats = state.get('stats')
+	if not isinstance(stats, dict) or not isinstance(stats.get('checked_in_today'), bool):
+		raise RuntimeError('未返回今日签到状态')
+	return bool(stats['checked_in_today'])
+
+
 async def read_profile(page: Page, provider: ProviderConfig, login: str, expected_id: str | None) -> tuple[dict, bool]:
 	origin = provider.domain.rstrip('/')
 	# 页面可能并发请求余额和签到记录，导航前同时订阅，防止漏掉快速响应。
@@ -116,26 +148,45 @@ async def read_profile(page: Page, provider: ProviderConfig, login: str, expecte
 	):
 		await page.goto(origin + '/profile', wait_until='domcontentloaded')
 		user = await _success_data(await current_user.value)
-		user_id = user.get('id')
-		if not user_id or (expected_id is not None and str(user_id) != expected_id):
-			raise RuntimeError('个人资料中的账号 ID 不符')
-		identifiers = {
-			name.strip().casefold()
-			for name in (user.get('username'), user.get('email'))
-			if isinstance(name, str) and name.strip()
-		}
-		# 站点返回了登录名时，即使配置的 ID 与缓存一致，也须核对当前账号。
-		if (identifiers or expected_id is None) and login.strip().casefold() not in identifiers:
-			raise RuntimeError('个人资料与配置的登录账号不符')
-	state = await _success_data(await calendar.value)
-	stats = state.get('stats')
-	if not isinstance(stats, dict) or not isinstance(stats.get('checked_in_today'), bool):
-		raise RuntimeError('个人资料页未返回今日签到状态')
-	return user, stats['checked_in_today']
+		_verify_user(user, expected_id, login)
+	return user, await _read_checkin_state(await calendar.value)
 
 
-async def click_checkin(page: Page, provider: ProviderConfig) -> None:
+async def click_checkin(page: Page, provider: ProviderConfig) -> dict[str, str]:
 	origin = provider.domain.rstrip('/')
 	async with page.expect_response(_response_for(origin + CHECKIN_PATH, 'POST')) as submitted:
 		await page.get_by_role('button', name=CHECKIN_BUTTON).click()
-	await _success_data(await submitted.value)
+	response = await submitted.value
+	await _success_data(response)
+	# 复用刚才的同源认证读取余额和记录，避免重新导航打断页面刷新或登录状态。
+	headers = {}
+	for name in ('Authorization', provider.api_user_key):
+		if value := await response.request.header_value(name):
+			headers[name] = value
+	return headers
+
+
+@asynccontextmanager
+async def profile_request_session(provider: ProviderConfig) -> AsyncIterator[APIRequestContext]:
+	proxy = cast(ProxySettings | None, get_playwright_proxy(use_proxy=provider.use_proxy))
+	async with async_playwright() as driver:
+		request = await driver.request.new_context(proxy=proxy)
+		try:
+			yield request
+		finally:
+			await request.dispose()
+
+
+async def request_profile(
+	request: APIRequestContext, provider: ProviderConfig, headers: dict[str, str], expected_id: str
+) -> tuple[dict, bool]:
+	origin = provider.domain.rstrip('/')
+	user = await _success_data(await request.get(origin + provider.user_info_path, headers=headers, max_redirects=0))
+	_verify_user(user, expected_id)
+	state = await request.get(origin + CHECKIN_PATH, headers=headers, max_redirects=0)
+	return user, await _read_checkin_state(state)
+
+
+async def submit_profile_checkin(request: APIRequestContext, provider: ProviderConfig, headers: dict[str, str]) -> None:
+	response = await request.post(provider.domain.rstrip('/') + CHECKIN_PATH, headers=headers, max_redirects=0)
+	await _success_data(response)

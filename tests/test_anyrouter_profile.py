@@ -18,6 +18,8 @@ class SiteState(TypedDict):
 	record_submission: bool
 	logins: int
 	posts: int
+	profile_loads: int
+	reject_profile_reload: bool
 	profile_ids: list[int]
 	auth: list[str | None]
 	error: str | None
@@ -57,15 +59,18 @@ def local_site(monkeypatch):
 		'record_submission': True,
 		'logins': 0,
 		'posts': 0,
+		'profile_loads': 0,
+		'reject_profile_reload': False,
 		'profile_ids': [42, 42],
 		'auth': [],
 		'error': None,
 	}
 
 	def unexpected_client(*args, **kwargs):
-		raise AssertionError('Official password login left the browser session')
+		raise AssertionError('Official AnyRouter account used the legacy flow')
 
 	monkeypatch.setattr('checkin.login_with_credentials', unexpected_client)
+	monkeypatch.setattr('checkin.get_waf_cookies_with_browser', unexpected_client)
 	monkeypatch.setattr('checkin.run_check_in_requests', unexpected_client)
 
 	class Site(BaseHTTPRequestHandler):
@@ -95,10 +100,12 @@ def local_site(monkeypatch):
 			if path == '/dashboard':
 				return self.reply('<main>Dashboard</main>')
 			if path == '/profile':
+				state['profile_loads'] += 1
+				if state['reject_profile_reload'] and state['profile_loads'] > 1:
+					return self.reply('', 302, {'Location': '/sign-in'})
 				return self.reply(PROFILE)
 			if path in ('/api/user/self', '/api/user/checkin'):
-				state['auth'].append(self.headers.get('Authorization'))
-				if self.headers.get('Authorization') != 'Bearer fixture':
+				if not self.authorized():
 					return self.reply({'success': False}, 401)
 				if path == '/api/user/self':
 					if state['self_status'] != 200:
@@ -117,6 +124,13 @@ def local_site(monkeypatch):
 					)
 				return self.reply({'success': True, 'data': {'stats': {'checked_in_today': state['checked']}}})
 			self.reply({}, 404)
+
+		def authorized(self):
+			authorization = self.headers.get('Authorization')
+			state['auth'].append(authorization)
+			if authorization == 'Bearer fixture':
+				return self.headers.get('Cookie') == 'fixture_session=active'
+			return authorization == 'Bearer fixture-user-token' and self.headers.get('New-Api-User') == '42'
 
 		def do_POST(self):
 			path = urlsplit(self.path).path
@@ -140,8 +154,7 @@ def local_site(monkeypatch):
 				)
 			if path == '/api/user/checkin':
 				state['posts'] += 1
-				state['auth'].append(self.headers.get('Authorization'))
-				if self.headers.get('Authorization') != 'Bearer fixture':
+				if not self.authorized():
 					return self.reply({'success': False}, 401)
 				if state['error']:
 					return self.reply({'success': False, 'message': state['error']})
@@ -172,11 +185,49 @@ async def run_account(login='sample@example.invalid', api_user=None):
 
 
 async def test_checkin_uses_one_authenticated_web_session(local_site):
+	local_site['reject_profile_reload'] = True
 	success, before, after = await run_account()
 	assert success
 	assert (1.0, 2.0, '签到成功') == (before['quota'], after['quota'], after['check_in_status'])
 	assert (1, 1) == (local_site['logins'], local_site['posts'])
 	assert set(local_site['auth']) == {'Bearer fixture'}
+
+
+async def run_bearer_account(cookies):
+	account = AccountConfig.from_dict({'cookies': cookies, 'api_user': 42}, 0)
+	return await check_in_account(account, 0, AppConfig.load_from_env())
+
+
+@pytest.mark.parametrize('authorization', ['fixture-user-token', 'Bearer fixture-user-token'])
+async def test_configured_authorization_is_used_as_a_bearer_header(local_site, authorization):
+	success, before, after = await run_bearer_account({'authorization': authorization})
+	assert success
+	assert (1.0, 2.0, '签到成功') == (before['quota'], after['quota'], after['check_in_status'])
+	assert (0, 1) == (local_site['logins'], local_site['posts'])
+	assert {'Bearer fixture-user-token'} == set(local_site['auth'])
+
+
+@pytest.mark.parametrize('token,expected', [('expired-token', 'HTTP 401'), ('fixture-user-token', '账号 ID')])
+async def test_bearer_must_authenticate_the_configured_account(local_site, token, expected):
+	local_site['profile_ids'] = [99]
+	success, _, detail = await run_bearer_account({'authorization': token})
+	assert not success and expected in detail['error']
+	assert token not in detail['error']
+	assert 0 == local_site['posts']
+
+
+async def test_legacy_session_reports_how_to_update_configuration(local_site):
+	success, _, detail = await run_bearer_account({'session': 'old-session'})
+	assert not success and 'cookies.authorization' in detail['error']
+	assert ([], 0) == (local_site['auth'], local_site['posts'])
+
+
+async def test_bearer_account_already_checked_in_does_not_submit(local_site):
+	local_site['checked'] = True
+	success, before, after = await run_bearer_account({'authorization': 'fixture-user-token'})
+	assert success and after['check_in_status'] == '今日已签到'
+	assert before['quota'] == after['quota']
+	assert 0 == local_site['posts']
 
 
 async def test_already_checked_in_does_not_submit(local_site):

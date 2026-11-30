@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sys
+from contextlib import AsyncExitStack
 from datetime import datetime
 from urllib.parse import urlsplit
 
@@ -21,7 +22,15 @@ from cloakbrowser import launch_async
 from dotenv import load_dotenv
 from playwright.async_api import Error as PlaywrightError
 
-from utils.anyrouter_profile import click_checkin, profile_session, read_profile
+from utils.anyrouter_profile import (
+	bearer_authorization,
+	click_checkin,
+	profile_request_session,
+	profile_session,
+	read_profile,
+	request_profile,
+	submit_profile_checkin,
+)
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -434,25 +443,48 @@ def build_check_in_detail(name: str, success: bool, before: dict | None, after: 
 	return detail
 
 
-async def check_in_anyrouter_profile(account: AccountConfig, provider: ProviderConfig, account_name: str):
-	"""官网前端负责会话续期与请求认证，签到前后各自核验账号和余额。"""
-	assert account.email is not None and account.password is not None
+async def check_in_anyrouter_profile(
+	account: AccountConfig, provider: ProviderConfig, account_name: str
+) -> tuple[bool, dict | None, dict]:
+	"""使用当前账号完成官网签到，并核验签到前后的余额与状态。"""
 	before = None
-	stage = '官网登录'
+	stage = '读取认证配置'
+	credentials = None
 	try:
-		async with profile_session(provider, account.email, account.password, account_name) as page:
-			api_user = str(account.api_user) if account.api_user is not None else None
-			stage = '核验账号、余额及今日签到状态'
-			user, checked = await read_profile(page, provider, account.email, api_user)
+		api_user = str(account.api_user) if account.api_user is not None else None
+		async with AsyncExitStack() as resources:
+			page = None
+			headers: dict[str, str] = {}
+			if account.email and account.password:
+				stage = '官网登录'
+				print(f'[AUTH] {account_name}: Using auth method -> username/email+password')
+				page = await resources.enter_async_context(
+					profile_session(provider, account.email, account.password, account_name)
+				)
+				request = page.request
+				stage = '核验账号、余额及今日签到状态'
+				user, checked = await read_profile(page, provider, account.email, api_user)
+			else:
+				credentials = bearer_authorization(parse_cookies(account.cookies).get('authorization'))
+				if not api_user:
+					raise RuntimeError('Bearer 认证需要配置 api_user')
+				print(f'[AUTH] {account_name}: Using auth method -> Bearer token')
+				headers = {'Authorization': credentials, provider.api_user_key: api_user}
+				request = await resources.enter_async_context(profile_request_session(provider))
+				stage = '核验账号、余额及今日签到状态'
+				user, checked = await request_profile(request, provider, headers, api_user)
 			before = user_info_from_profile(user)
 			if not before['success']:
 				raise RuntimeError(before['error'])
 			if checked:
 				return True, before, {**before, 'check_in_status': '今日已签到'}
 			stage = '提交官网签到'
-			await click_checkin(page, provider)
+			if page is not None:
+				headers = await click_checkin(page, provider)
+			else:
+				await submit_profile_checkin(request, provider, headers)
 			stage = '核验签到后的账号、余额及记录'
-			updated, checked = await read_profile(page, provider, account.email, str(user['id']))
+			updated, checked = await request_profile(request, provider, headers, str(user['id']))
 			after = user_info_from_profile(updated)
 			if not checked or not after['success']:
 				raise RuntimeError(after.get('error', '官网未确认今日签到'))
@@ -462,6 +494,8 @@ async def check_in_anyrouter_profile(account: AccountConfig, provider: ProviderC
 		error = f'{stage}失败（{type(exc).__name__}），请检查官网页面及验证提示'
 	except (OSError, RuntimeError, ValueError, TypeError) as exc:
 		error = f'{stage}失败：{exc}'
+		if credentials:
+			error = error.replace(credentials.removeprefix('Bearer '), '[已隐藏]')
 	print(f'[FAILED] {account_name}: {error}')
 	return False, before, {'success': False, 'error': error}
 
@@ -477,6 +511,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return False, None, None
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
+	if provider_config.uses_anyrouter_profile():
+		return await check_in_anyrouter_profile(account, provider_config, account_name)
 
 	# 用户名或邮箱密码优先；登录失败不能回退到旧会话制造签到成功。
 	all_cookies = None
@@ -486,8 +522,6 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	if account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting username/email and password login (priority)...')
 		assert account.email is not None and account.password is not None
-		if provider_config.uses_anyrouter_profile():
-			return await check_in_anyrouter_profile(account, provider_config, account_name)
 		login_result = await login_with_credentials(
 			account_name,
 			provider_config,
