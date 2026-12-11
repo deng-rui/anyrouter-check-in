@@ -451,6 +451,7 @@ async def check_in_anyrouter_profile(
 	before = None
 	stage = '读取认证配置'
 	credentials = None
+	refresh_cookie = account.new_api_refresh
 	try:
 		api_user = str(account.api_user) if account.api_user is not None else None
 		async with AsyncExitStack() as resources:
@@ -466,7 +467,6 @@ async def check_in_anyrouter_profile(
 				stage = '网页登录后核验账号、余额及今日签到状态'
 				user, checked = await read_profile(page, provider, account.email, api_user)
 			else:
-				refresh_cookie = account.new_api_refresh
 				if refresh_cookie:
 					print(f'[AUTH] {account_name}: Using auth method -> new_api_refresh')
 				else:
@@ -474,8 +474,10 @@ async def check_in_anyrouter_profile(
 					print(f'[AUTH] {account_name}: Using auth method -> Bearer token')
 				if not api_user:
 					raise RuntimeError('令牌认证需要配置 api_user')
+				stage = '创建令牌请求会话'
 				request = await resources.enter_async_context(profile_request_session(provider, refresh_cookie))
 				if refresh_cookie:
+					stage = '刷新访问令牌'
 					credentials = await refresh_profile_token(request, provider)
 				headers = {'Authorization': credentials, provider.api_user_key: api_user}
 				stage = '使用配置的令牌核验账号、余额及今日签到状态'
@@ -497,12 +499,13 @@ async def check_in_anyrouter_profile(
 				raise RuntimeError(after.get('error', '官网未确认今日签到'))
 			return True, before, {**after, 'check_in_status': '签到成功'}
 	except PlaywrightError as exc:
-		# Playwright 的操作日志可能包含表单输入，不将原异常写入日志和通知。
-		error = f'{stage}失败（{type(exc).__name__}），请检查官网页面及验证提示'
+		# Playwright 的异常可能包含请求头和表单值，日志与通知只保留操作阶段和异常类型。
+		error = f'{stage}失败（Playwright {type(exc).__name__}）'
 	except (OSError, RuntimeError, ValueError, TypeError) as exc:
 		error = f'{stage}失败：{exc}'
-		if credentials:
-			error = error.replace(credentials.removeprefix('Bearer '), '[已隐藏]')
+		for secret in (credentials and credentials.removeprefix('Bearer '), refresh_cookie):
+			if isinstance(secret, str) and (value := secret.strip()):
+				error = error.replace(value, '[已隐藏]')
 	print(f'[FAILED] {account_name}: {error}')
 	return False, before, {'success': False, 'error': error}
 

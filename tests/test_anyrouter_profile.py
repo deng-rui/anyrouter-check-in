@@ -235,6 +235,32 @@ async def test_new_api_refresh_is_exchanged_before_profile_requests(local_site):
 	assert 1 == local_site['posts']
 
 
+@pytest.mark.parametrize(
+	('refresh_status', 'submit_error', 'expected', 'posts'),
+	[
+		(401, None, '刷新访问令牌失败：/api/user/auth/refresh 返回 HTTP 401', 0),
+		(
+			200,
+			'fixture-refresh 和 fixture-access-token',
+			'提交官网签到失败：/api/user/checkin 请求失败：[已隐藏] 和 [已隐藏]',
+			1,
+		),
+	],
+)
+async def test_refresh_failures_report_stage_and_hide_tokens(
+	local_site, capsys, refresh_status, submit_error, expected, posts
+):
+	local_site['refresh_status'] = refresh_status
+	local_site['error'] = submit_error
+	account = AccountConfig.from_dict({'new_api_refresh': ' fixture-refresh ', 'api_user': 42}, 0)
+	success, _, detail = await check_in_account(account, 0, AppConfig.load_from_env())
+	assert not success
+	assert expected == detail['error']
+	assert posts == local_site['posts']
+	output = capsys.readouterr().out
+	assert 'fixture-refresh' not in output and 'fixture-access-token' not in output
+
+
 @pytest.mark.parametrize('token,expected', [('expired-token', 'HTTP 401'), ('fixture-user-token', '账号 ID')])
 async def test_bearer_must_authenticate_the_configured_account(local_site, token, expected):
 	local_site['profile_ids'] = [99]

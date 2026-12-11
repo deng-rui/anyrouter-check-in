@@ -194,7 +194,11 @@ async def profile_request_session(
 						'value': refresh_cookie.strip(),
 						'domain': host,
 						'path': '/api/user/auth',
+						# storage_state 要求完整的 Cookie 属性；-1 表示仅在当前会话有效。
+						'expires': -1,
+						'httpOnly': True,
 						'secure': origin.startswith('https://'),
+						'sameSite': 'Strict',
 					}
 				],
 				'origins': [],
