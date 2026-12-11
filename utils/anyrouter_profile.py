@@ -1,6 +1,7 @@
 """处理 AnyRouter 新版个人资料与签到。"""
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -10,12 +11,21 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
-from playwright.async_api import APIRequestContext, APIResponse, Page, ProxySettings, Response, async_playwright
+from playwright.async_api import (
+	APIRequestContext,
+	APIResponse,
+	BrowserType,
+	Page,
+	ProxySettings,
+	Response,
+	async_playwright,
+)
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from utils.browser import load_browser_login_settings, password_login_profile, save_login_screenshot
 from utils.config import ProviderConfig
+from utils.debug import is_debug_enabled
 from utils.proxy import get_playwright_proxy
 
 CHECKIN_PATH = '/api/user/checkin'
@@ -24,6 +34,20 @@ CHECKIN_BUTTON = re.compile(
 	re.IGNORECASE,
 )
 BEARER_TOKEN = re.compile(r'(?:Bearer[ \t]+)?([A-Za-z0-9._~+/-]+=*)', re.IGNORECASE)
+
+
+class ProfileHTMLResponseError(RuntimeError):
+	"""保留本次 HTML 响应的正文，供请求会话关闭后生成静态预览。"""
+
+	def __init__(self, message: str, body: bytes):
+		super().__init__(message)
+		self.body = body
+
+
+def _chromium_channel(chromium: BrowserType) -> str:
+	if Path(chromium.executable_path).is_file():
+		return 'chromium'
+	return 'msedge' if os.name == 'nt' else 'chrome'
 
 
 def bearer_authorization(value: object) -> str:
@@ -39,19 +63,28 @@ def _response_for(url: str, method: str) -> Callable[[Response], bool]:
 
 async def _success_data(response: Response | APIResponse) -> dict:
 	path = urlsplit(response.url).path
+	media_type = response.headers.get('content-type', '').partition(';')[0].strip().lower()
 	if not response.ok:
-		raise RuntimeError(f'{path} 返回 HTTP {response.status}')
+		message = f'{path} 返回 HTTP {response.status}'
+		if media_type == 'text/html' and is_debug_enabled():
+			try:
+				body = await response.body()
+			except PlaywrightError:
+				raise RuntimeError(message) from None
+			raise ProfileHTMLResponseError(message, body)
+		raise RuntimeError(message)
 	body = await response.body()
 	try:
 		payload = json.loads(body)
 	except ValueError as exc:
-		media_type = response.headers.get('content-type', '').partition(';')[0].strip().lower()
 		detail = f'（HTTP {response.status}，{media_type or "未声明 Content-Type"}）'
 		if media_type == 'text/html':
 			# 普通维护页也可能返回 200。仅在 HTML 中有已知验证脚本标记时提示人工核验。
 			if b'<script' in body.lower() and b'acw_sc__v2' in body:
-				raise RuntimeError(f'{path} 返回站点验证页{detail}，请在官网个人资料页核对今日签到状态') from exc
-			raise RuntimeError(f'{path} 返回 HTML 页面{detail}') from exc
+				message = f'{path} 返回站点验证页{detail}，请在官网完成验证并核对今日签到状态'
+			else:
+				message = f'{path} 返回 HTML 页面{detail}'
+			raise ProfileHTMLResponseError(message, body) from exc
 		raise RuntimeError(f'{path} 未返回有效 JSON{detail}') from exc
 	if not isinstance(payload, dict) or payload.get('success') is not True:
 		message = payload.get('message') if isinstance(payload, dict) else None
@@ -60,6 +93,48 @@ async def _success_data(response: Response | APIResponse) -> dict:
 	if not isinstance(data, dict):
 		raise RuntimeError(f'{path} 缺少响应数据')
 	return data
+
+
+async def save_profile_html_preview(error: ProfileHTMLResponseError, account_name: str, secrets: list[str]) -> None:
+	"""离线截取接口实际返回的静态 HTML，截图失败时保留原来的业务错误。"""
+	if not is_debug_enabled():
+		return
+	try:
+		markup = error.body.decode('utf-8', errors='replace')
+		decoded = html.unescape(markup)
+		# 刷新接口也可能把新令牌包在 HTML 里，此时调用方还不知道它的值。
+		if any(secret in decoded for secret in secrets) or re.search(
+			r'\b(?:access_token|refresh_token|new_api_refresh|authorization|bearer)\b', decoded, re.IGNORECASE
+		):
+			markup = '<p>响应可能含有认证信息，已省略正文。</p>'
+		preview = (
+			'<meta charset="utf-8"><p>API 响应静态预览 · 已禁用脚本和外部资源</p>'
+			f'<p>{html.escape(str(error))}</p><hr>{markup}'
+		)
+		async with async_playwright() as driver:
+			browser = await driver.chromium.launch(channel=_chromium_channel(driver.chromium))
+			try:
+				page = await browser.new_page(java_script_enabled=False, offline=True, service_workers='block')
+				# 仅在内存中应答一次虚构地址，禁止原文中的脚本、跳转、表单和外部资源访问站点。
+				preview_url = 'https://preview.invalid/'
+				await page.route('**/*', lambda route: route.abort())
+				await page.route(
+					preview_url,
+					lambda route: route.fulfill(
+						headers={
+							'Content-Type': 'text/html; charset=utf-8',
+							'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+						},
+						body=preview,
+					),
+					times=1,
+				)
+				await page.goto(preview_url, wait_until='domcontentloaded', timeout=10_000)
+				await save_login_screenshot(page, 'anyrouter', account_name, 'api-html-static', full_page=False)
+			finally:
+				await browser.close()
+	except (PlaywrightError, OSError, ValueError) as exc:
+		print(f'[WARN] {account_name}: 无法保存接口 HTML 静态预览（{type(exc).__name__}）')
 
 
 @asynccontextmanager
@@ -71,11 +146,7 @@ async def profile_session(
 	settings = load_browser_login_settings(f'web-{account_key}', 'anyrouter', persist_profile=provider.persist_profile)
 	origin = provider.domain.rstrip('/')
 	async with async_playwright() as driver:
-		channel = (
-			'chromium'
-			if Path(driver.chromium.executable_path).is_file()
-			else ('msedge' if os.name == 'nt' else 'chrome')
-		)
+		channel = _chromium_channel(driver.chromium)
 		options: dict = {'channel': channel, 'headless': settings.headless}
 		if proxy := get_playwright_proxy(use_proxy=provider.use_proxy):
 			options['proxy'] = proxy
@@ -116,6 +187,7 @@ async def profile_session(
 					await password_login_profile(response)
 					raise RuntimeError('登录后未进入控制台，请检查站点验证提示') from None
 			yield page
+			await save_login_screenshot(page, 'anyrouter', account_name, 'profile-result')
 		except (PlaywrightError, RuntimeError, ValueError, TypeError):
 			if page is not None:
 				await save_login_screenshot(page, 'anyrouter', account_name, 'profile-error')

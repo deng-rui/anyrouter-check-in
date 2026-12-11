@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from checkin import check_in_account
-from utils import config
+from utils import anyrouter_profile, config
 from utils.config import AccountConfig, AppConfig
 
 
@@ -18,6 +18,8 @@ class SiteState(TypedDict):
 	self_response: tuple[str, str] | None
 	refresh_status: int
 	refresh_token: str | None
+	refresh_html: str | None
+	refreshes: int
 	record_submission: bool
 	logins: int
 	posts: int
@@ -62,6 +64,8 @@ def local_site(monkeypatch):
 		'self_response': None,
 		'refresh_status': 200,
 		'refresh_token': 'fixture-access-token',
+		'refresh_html': None,
+		'refreshes': 0,
 		'record_submission': True,
 		'logins': 0,
 		'posts': 0,
@@ -148,8 +152,11 @@ def local_site(monkeypatch):
 		def do_POST(self):
 			path = urlsplit(self.path).path
 			if path == '/api/user/auth/refresh':
+				state['refreshes'] += 1
 				if self.headers.get('Cookie') != 'new_api_refresh=fixture-refresh':
 					return self.reply({'success': False}, 401)
+				if state['refresh_html'] is not None:
+					return self.reply(state['refresh_html'], state['refresh_status'])
 				if state['refresh_status'] != 200:
 					return self.reply({'success': False}, state['refresh_status'])
 				return self.reply({'success': True, 'data': {'access_token': state['refresh_token']}})
@@ -233,6 +240,62 @@ async def test_new_api_refresh_is_exchanged_before_profile_requests(local_site):
 	assert (1.0, 2.0, '签到成功') == (before['quota'], after['quota'], after['check_in_status'])
 	assert {'Bearer fixture-access-token'} == set(local_site['auth'])
 	assert 1 == local_site['posts']
+
+
+@pytest.mark.parametrize(
+	('checked', 'status', 'expected', 'label'),
+	[(True, 200, '今日已签到', 'result'), (False, 200, '签到成功', 'result'), (False, 401, 'HTTP 401', 'error')],
+)
+async def test_debug_web_profile_saves_png(local_site, tmp_path, monkeypatch, checked, status, expected, label):
+	monkeypatch.setenv('DEBUG_MODE', 'true')
+	monkeypatch.setenv('CHECKIN_SCREENSHOT_DIR', str(tmp_path))
+	local_site['checked'] = checked
+	local_site['self_status'] = status
+	success, _, detail = await run_account()
+	assert success == (status == 200)
+	assert expected in detail['check_in_status' if success else 'error']
+	(image,) = tmp_path.glob(f'anyrouter_测试账号_*_profile-{label}.png')
+	assert image.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+
+
+@pytest.mark.parametrize(
+	('debug', 'status', 'private_text'),
+	[
+		(True, 200, ''),
+		(True, 403, 'Cookie: fixture&#45;refresh'),
+		(True, 200, 'access_token: fresh-secret'),
+		(False, 200, ''),
+	],
+)
+async def test_refresh_html_preview_is_offline_and_preserves_failure(
+	local_site, tmp_path, monkeypatch, debug, status, private_text
+):
+	monkeypatch.setenv('DEBUG_MODE', str(debug))
+	monkeypatch.setenv('CHECKIN_SCREENSHOT_DIR', str(tmp_path))
+	local_site['refresh_status'] = status
+	local_site['refresh_html'] = (
+		'<h1>Verify this request</h1>'
+		'<script>/* acw_sc__v2 */ document.querySelector("h1").remove()</script>'
+		f'<img src="{config.ANYROUTER_ORIGIN}/profile"><p>{private_text}</p>'
+	)
+	save = anyrouter_profile.save_login_screenshot
+
+	async def inspect_and_save(page, provider, name, label, **options):
+		body = await page.locator('body').inner_text()
+		assert ('已省略正文' if private_text else 'Verify this request') in body
+		assert 'fixture-refresh' not in body and 'fresh-secret' not in body
+		return await save(page, provider, name, label, **options)
+
+	monkeypatch.setattr(anyrouter_profile, 'save_login_screenshot', inspect_and_save)
+	account = AccountConfig.from_dict({'name': 'AN-R-1', 'new_api_refresh': 'fixture-refresh', 'api_user': 42}, 0)
+	success, before, detail = await check_in_account(account, 0, AppConfig.load_from_env())
+	assert not success and before is None
+	assert '刷新访问令牌失败' in detail['error'] and f'HTTP {status}' in detail['error']
+	assert (1, 0, 0) == (local_site['refreshes'], local_site['profile_loads'], local_site['posts'])
+	images = list(tmp_path.glob('anyrouter_AN-R-1_*_api-html-static.png'))
+	assert len(images) == int(debug)
+	if debug:
+		assert images[0].read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
 
 
 @pytest.mark.parametrize(

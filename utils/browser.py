@@ -253,12 +253,14 @@ async def save_login_screenshot(
 	provider: str,
 	account_name: str,
 	label: str,
+	*,
+	full_page: bool = True,
 ) -> Path | None:
+	"""调试模式下保存截图并登记产物，遮盖表单输入值。"""
 	if not is_debug_enabled():
 		return None
 
 	screenshot_dir = get_screenshot_dir()
-	screenshot_dir.mkdir(parents=True, exist_ok=True)
 	timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
 	filename = (
 		f'{_sanitize_screenshot_part(provider)}_{_sanitize_screenshot_part(account_name)}'
@@ -266,7 +268,13 @@ async def save_login_screenshot(
 	)
 	path = screenshot_dir / filename
 	try:
-		await page.screenshot(path=str(path), full_page=True, timeout=15_000)
+		screenshot_dir.mkdir(parents=True, exist_ok=True)
+		await page.screenshot(
+			path=str(path),
+			full_page=full_page,
+			mask=[page.locator('input:not([type="button"]):not([type="submit"]), textarea, [contenteditable="true"]')],
+			timeout=15_000,
+		)
 		_pending_notify_screenshots.append(path)
 		print(f'[INFO] Screenshot saved: {path}')
 		return path

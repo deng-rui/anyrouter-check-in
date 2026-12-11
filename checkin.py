@@ -23,6 +23,7 @@ from dotenv import load_dotenv
 from playwright.async_api import Error as PlaywrightError
 
 from utils.anyrouter_profile import (
+	ProfileHTMLResponseError,
 	bearer_authorization,
 	click_checkin,
 	profile_request_session,
@@ -30,6 +31,7 @@ from utils.anyrouter_profile import (
 	read_profile,
 	refresh_profile_token,
 	request_profile,
+	save_profile_html_preview,
 	submit_profile_checkin,
 )
 from utils.browser import (
@@ -449,13 +451,13 @@ async def check_in_anyrouter_profile(
 ) -> tuple[bool, dict | None, dict]:
 	"""使用当前账号完成官网签到，并核验签到前后的余额与状态。"""
 	before = None
+	page = None
 	stage = '读取认证配置'
 	credentials = None
 	refresh_cookie = account.new_api_refresh
 	try:
 		api_user = str(account.api_user) if account.api_user is not None else None
 		async with AsyncExitStack() as resources:
-			page = None
 			headers: dict[str, str] = {}
 			if account.email and account.password:
 				stage = '官网登录'
@@ -503,9 +505,12 @@ async def check_in_anyrouter_profile(
 		error = f'{stage}失败（Playwright {type(exc).__name__}）'
 	except (OSError, RuntimeError, ValueError, TypeError) as exc:
 		error = f'{stage}失败：{exc}'
-		for secret in (credentials and credentials.removeprefix('Bearer '), refresh_cookie):
-			if isinstance(secret, str) and (value := secret.strip()):
-				error = error.replace(value, '[已隐藏]')
+		values = (credentials and credentials.removeprefix('Bearer '), refresh_cookie)
+		secrets = [value.strip() for value in values if isinstance(value, str) and value.strip()]
+		for secret in secrets:
+			error = error.replace(secret, '[已隐藏]')
+		if page is None and isinstance(exc, ProfileHTMLResponseError):
+			await save_profile_html_preview(exc, account_name, secrets)
 	print(f'[FAILED] {account_name}: {error}')
 	return False, before, {'success': False, 'error': error}
 
