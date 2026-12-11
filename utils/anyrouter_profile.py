@@ -1,6 +1,7 @@
 """处理 AnyRouter 新版个人资料与签到。"""
 
 import hashlib
+import json
 import os
 import re
 from collections.abc import AsyncIterator, Callable
@@ -40,10 +41,18 @@ async def _success_data(response: Response | APIResponse) -> dict:
 	path = urlsplit(response.url).path
 	if not response.ok:
 		raise RuntimeError(f'{path} 返回 HTTP {response.status}')
+	body = await response.body()
 	try:
-		payload = await response.json()
+		payload = json.loads(body)
 	except ValueError as exc:
-		raise RuntimeError(f'{path} 未返回 JSON，请检查站点验证提示') from exc
+		media_type = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+		detail = f'（HTTP {response.status}，{media_type or "未声明 Content-Type"}）'
+		if media_type == 'text/html':
+			# 普通维护页也可能返回 200。仅在 HTML 中有已知验证脚本标记时提示人工核验。
+			if b'<script' in body.lower() and b'acw_sc__v2' in body:
+				raise RuntimeError(f'{path} 返回站点验证页{detail}，请在官网个人资料页核对今日签到状态') from exc
+			raise RuntimeError(f'{path} 返回 HTML 页面{detail}') from exc
+		raise RuntimeError(f'{path} 未返回有效 JSON{detail}') from exc
 	if not isinstance(payload, dict) or payload.get('success') is not True:
 		message = payload.get('message') if isinstance(payload, dict) else None
 		raise RuntimeError(f'{path} 请求失败：{message or "响应格式异常"}')

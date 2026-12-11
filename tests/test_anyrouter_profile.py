@@ -15,6 +15,7 @@ class SiteState(TypedDict):
 	checked: bool | None
 	login_challenge: bool
 	self_status: int
+	self_response: tuple[str, str] | None
 	record_submission: bool
 	logins: int
 	posts: int
@@ -56,6 +57,7 @@ def local_site(monkeypatch):
 		'checked': False,
 		'login_challenge': False,
 		'self_status': 200,
+		'self_response': None,
 		'record_submission': True,
 		'logins': 0,
 		'posts': 0,
@@ -77,11 +79,12 @@ def local_site(monkeypatch):
 		def log_message(self, *args):
 			pass
 
-		def reply(self, content, status=200, headers=None):
-			is_html = isinstance(content, str)
-			body = (content if is_html else json.dumps(content)).encode()
+		def reply(self, content, status=200, headers=None, *, media_type=None):
+			is_text = isinstance(content, str)
+			body = (content if is_text else json.dumps(content)).encode()
 			self.send_response(status)
-			self.send_header('Content-Type', ('text/html' if is_html else 'application/json') + '; charset=utf-8')
+			media_type = media_type or ('text/html' if is_text else 'application/json')
+			self.send_header('Content-Type', media_type + '; charset=utf-8')
 			self.send_header('Content-Length', str(len(body)))
 			for name, value in (headers or {}).items():
 				self.send_header(name, value)
@@ -108,6 +111,9 @@ def local_site(monkeypatch):
 				if not self.authorized():
 					return self.reply({'success': False}, 401)
 				if path == '/api/user/self':
+					if state['self_response'] is not None:
+						media_type, body = state['self_response']
+						return self.reply(body, state['self_status'], media_type=media_type)
 					if state['self_status'] != 200:
 						return self.reply({'success': False}, state['self_status'])
 					user_id = state['profile_ids'].pop(0)
@@ -267,6 +273,29 @@ async def test_unauthorized_profile_stops_before_submission(local_site):
 	success, _, detail = await run_account()
 	assert not success and 'HTTP 401' in detail['error']
 	assert 0 == local_site['posts']
+
+
+@pytest.mark.parametrize(
+	('password_login', 'media_type', 'body', 'reason'),
+	[
+		(False, 'text/html', '<html><script>/* acw_sc__v2 body-only */</script></html>', '返回站点验证页'),
+		(True, 'text/html', '<html><h1>Maintenance: body-only</h1></html>', '返回 HTML 页面'),
+		(False, 'application/json', '{"body-only":', '未返回有效 JSON'),
+	],
+)
+async def test_non_json_profile_reports_cause_without_submitting(local_site, password_login, media_type, body, reason):
+	local_site['self_response'] = (media_type, body)
+	if password_login:
+		success, before, detail = await run_account()
+		stage = '网页登录后'
+	else:
+		success, before, detail = await run_bearer_account({'authorization': 'fixture-user-token'})
+		stage = '使用配置的令牌'
+	assert not success and before is None
+	assert stage in detail['error']
+	assert f'/api/user/self {reason}（HTTP 200，{media_type}）' in detail['error']
+	assert 'body-only' not in detail['error']
+	assert (int(password_login), 0) == (local_site['logins'], local_site['posts'])
 
 
 async def test_post_checkin_profile_must_be_same_user(local_site):

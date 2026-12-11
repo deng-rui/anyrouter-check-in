@@ -462,7 +462,7 @@ async def check_in_anyrouter_profile(
 					profile_session(provider, account.email, account.password, account_name)
 				)
 				request = page.request
-				stage = '核验账号、余额及今日签到状态'
+				stage = '网页登录后核验账号、余额及今日签到状态'
 				user, checked = await read_profile(page, provider, account.email, api_user)
 			else:
 				credentials = bearer_authorization(parse_cookies(account.cookies).get('authorization'))
@@ -471,7 +471,7 @@ async def check_in_anyrouter_profile(
 				print(f'[AUTH] {account_name}: Using auth method -> Bearer token')
 				headers = {'Authorization': credentials, provider.api_user_key: api_user}
 				request = await resources.enter_async_context(profile_request_session(provider))
-				stage = '核验账号、余额及今日签到状态'
+				stage = '使用配置的令牌核验账号、余额及今日签到状态'
 				user, checked = await request_profile(request, provider, headers, api_user)
 			before = user_info_from_profile(user)
 			if not before['success']:
