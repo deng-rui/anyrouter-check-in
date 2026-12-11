@@ -176,14 +176,49 @@ async def click_checkin(page: Page, provider: ProviderConfig) -> dict[str, str]:
 
 
 @asynccontextmanager
-async def profile_request_session(provider: ProviderConfig) -> AsyncIterator[APIRequestContext]:
+async def profile_request_session(
+	provider: ProviderConfig, refresh_cookie: str | None = None
+) -> AsyncIterator[APIRequestContext]:
 	proxy = cast(ProxySettings | None, get_playwright_proxy(use_proxy=provider.use_proxy))
 	async with async_playwright() as driver:
-		request = await driver.request.new_context(proxy=proxy)
+		options: dict = {'proxy': proxy}
+		if refresh_cookie:
+			origin = provider.domain.rstrip('/')
+			host = urlsplit(origin).hostname
+			if not host:
+				raise RuntimeError('Provider domain 缺少有效主机名')
+			options['storage_state'] = {
+				'cookies': [
+					{
+						'name': 'new_api_refresh',
+						'value': refresh_cookie.strip(),
+						'domain': host,
+						'path': '/api/user/auth',
+						'secure': origin.startswith('https://'),
+					}
+				],
+				'origins': [],
+			}
+		request = await driver.request.new_context(**options)
 		try:
 			yield request
 		finally:
 			await request.dispose()
+
+
+async def refresh_profile_token(request: APIRequestContext, provider: ProviderConfig) -> str:
+	"""用会话刷新 Cookie 获取短期 Bearer 访问令牌。"""
+	origin = provider.domain.rstrip('/')
+	response = await request.post(
+		origin + '/api/user/auth/refresh',
+		headers={'Accept': 'application/json', 'Origin': origin, 'Referer': origin + '/'},
+		max_redirects=0,
+	)
+	data = await _success_data(response)
+	access_token = data.get('access_token')
+	if not isinstance(access_token, str) or not access_token.strip():
+		raise RuntimeError('/api/user/auth/refresh 缺少 access_token')
+	return bearer_authorization(access_token)
 
 
 async def request_profile(

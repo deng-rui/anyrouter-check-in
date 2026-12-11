@@ -16,6 +16,8 @@ class SiteState(TypedDict):
 	login_challenge: bool
 	self_status: int
 	self_response: tuple[str, str] | None
+	refresh_status: int
+	refresh_token: str | None
 	record_submission: bool
 	logins: int
 	posts: int
@@ -58,6 +60,8 @@ def local_site(monkeypatch):
 		'login_challenge': False,
 		'self_status': 200,
 		'self_response': None,
+		'refresh_status': 200,
+		'refresh_token': 'fixture-access-token',
 		'record_submission': True,
 		'logins': 0,
 		'posts': 0,
@@ -136,10 +140,19 @@ def local_site(monkeypatch):
 			state['auth'].append(authorization)
 			if authorization == 'Bearer fixture':
 				return self.headers.get('Cookie') == 'fixture_session=active'
-			return authorization == 'Bearer fixture-user-token' and self.headers.get('New-Api-User') == '42'
+			return (
+				authorization in {'Bearer fixture-user-token', 'Bearer fixture-access-token'}
+				and self.headers.get('New-Api-User') == '42'
+			)
 
 		def do_POST(self):
 			path = urlsplit(self.path).path
+			if path == '/api/user/auth/refresh':
+				if self.headers.get('Cookie') != 'new_api_refresh=fixture-refresh':
+					return self.reply({'success': False}, 401)
+				if state['refresh_status'] != 200:
+					return self.reply({'success': False}, state['refresh_status'])
+				return self.reply({'success': True, 'data': {'access_token': state['refresh_token']}})
 			if path == '/api/user/login':
 				state['logins'] += 1
 				body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
@@ -211,6 +224,15 @@ async def test_configured_authorization_is_used_as_a_bearer_header(local_site, a
 	assert (1.0, 2.0, '签到成功') == (before['quota'], after['quota'], after['check_in_status'])
 	assert (0, 1) == (local_site['logins'], local_site['posts'])
 	assert {'Bearer fixture-user-token'} == set(local_site['auth'])
+
+
+async def test_new_api_refresh_is_exchanged_before_profile_requests(local_site):
+	account = AccountConfig.from_dict({'new_api_refresh': 'fixture-refresh', 'api_user': 42}, 0)
+	success, before, after = await check_in_account(account, 0, AppConfig.load_from_env())
+	assert success
+	assert (1.0, 2.0, '签到成功') == (before['quota'], after['quota'], after['check_in_status'])
+	assert {'Bearer fixture-access-token'} == set(local_site['auth'])
+	assert 1 == local_site['posts']
 
 
 @pytest.mark.parametrize('token,expected', [('expired-token', 'HTTP 401'), ('fixture-user-token', '账号 ID')])

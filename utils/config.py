@@ -170,6 +170,7 @@ class AccountConfig:
 	password: str | None = None
 	github_session: str | None = None
 	linuxdo_session: str | None = None
+	new_api_refresh: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -181,6 +182,7 @@ class AccountConfig:
 
 		return cls(
 			cookies=cookies,
+			new_api_refresh=data.get('new_api_refresh') or oauth_cookies.get('new_api_refresh'),
 			api_user=data.get('api_user'),
 			provider=provider,
 			name=name if name else None,
@@ -197,6 +199,10 @@ class AccountConfig:
 	def has_oauth_session(self) -> bool:
 		"""AgentRouter 可使用第三方会话完成真实重登录。"""
 		return self.provider == 'agentrouter' and bool(self.github_session or self.linuxdo_session)
+
+	def has_refresh_token(self) -> bool:
+		"""判断是否配置了 AnyRouter 的会话刷新 Cookie。"""
+		return bool(self.new_api_refresh and self.new_api_refresh.strip())
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -235,7 +241,7 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} missing api_user - only password or OAuth login can omit it')
 				return None
 
-			if not account.cookies and not has_login and not has_oauth:
+			if not account.cookies and not has_login and not has_oauth and not account.has_refresh_token():
 				print(f'ERROR: Account {i + 1} must have cookies, email+password, or an OAuth session')
 				return None
 

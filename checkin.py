@@ -28,6 +28,7 @@ from utils.anyrouter_profile import (
 	profile_request_session,
 	profile_session,
 	read_profile,
+	refresh_profile_token,
 	request_profile,
 	submit_profile_checkin,
 )
@@ -465,12 +466,18 @@ async def check_in_anyrouter_profile(
 				stage = '网页登录后核验账号、余额及今日签到状态'
 				user, checked = await read_profile(page, provider, account.email, api_user)
 			else:
-				credentials = bearer_authorization(parse_cookies(account.cookies).get('authorization'))
+				refresh_cookie = account.new_api_refresh
+				if refresh_cookie:
+					print(f'[AUTH] {account_name}: Using auth method -> new_api_refresh')
+				else:
+					credentials = bearer_authorization(parse_cookies(account.cookies).get('authorization'))
+					print(f'[AUTH] {account_name}: Using auth method -> Bearer token')
 				if not api_user:
-					raise RuntimeError('Bearer 认证需要配置 api_user')
-				print(f'[AUTH] {account_name}: Using auth method -> Bearer token')
+					raise RuntimeError('令牌认证需要配置 api_user')
+				request = await resources.enter_async_context(profile_request_session(provider, refresh_cookie))
+				if refresh_cookie:
+					credentials = await refresh_profile_token(request, provider)
 				headers = {'Authorization': credentials, provider.api_user_key: api_user}
-				request = await resources.enter_async_context(profile_request_session(provider))
 				stage = '使用配置的令牌核验账号、余额及今日签到状态'
 				user, checked = await request_profile(request, provider, headers, api_user)
 			before = user_info_from_profile(user)

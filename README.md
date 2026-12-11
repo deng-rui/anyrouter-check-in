@@ -30,7 +30,7 @@
 
 ### 2. 获取账号信息
 
-AnyRouter 官网可以配置登录名和密码，脚本会登录并在 `/profile` 点击签到。也可配置 `cookies.authorization` 和 `api_user`，使用 NewAPI 的签到接口。
+AnyRouter 官网可以配置登录名和密码，脚本会登录并在 `/profile` 点击签到。也可配置 `cookies.authorization` 或 `new_api_refresh` 与 `api_user`，使用 NewAPI 的签到接口。
 
 #### 获取 AnyRouter 的 Authorization 和 API User
 
@@ -73,6 +73,7 @@ AnyRouter 官网可以配置登录名和密码，脚本会登录并在 `/profile
 - `email` + `password`：使用浏览器登录并核验账号身份，`email` 字段可填写用户名或邮箱
 - `github_session` / `linuxdo_session`：AgentRouter 的可选 OAuth 重登录方式，分别填写 GitHub 的 `user_session` 或 LinuxDo Connect 的 `_forum_session`；密码登录优先
 - `cookies.authorization` 用于 AnyRouter 官网的 Bearer 认证。自定义旧版服务商可按站点配置 `cookies.session`。
+- `new_api_refresh` 用于 New API 登录会话刷新。脚本会先调用 `/api/user/auth/refresh` 获取短期访问令牌，再用访问令牌核对账号、查询签到状态并提交签到。该字段填写刷新接口对应的 Cookie 值，不要加 `Bearer ` 前缀。
 - `api_user` 用于核对 Bearer 令牌所属的账号，也用于兼容旧版服务商的请求头。密码或 OAuth 登录可省略。
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
@@ -142,6 +143,7 @@ AgentRouter 的签到前余额需要有效旧会话才能查询；未提供或�
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
 - AnyRouter Bearer 认证返回 HTTP 401 时，请重新登录官网并更新 `cookies.authorization`。
+- `new_api_refresh` 失效时，请在官网重新登录并更新该字段。刷新成功后服务端可能轮换 Cookie，定时任务不会把轮换后的值回写到配置文件。
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
@@ -159,6 +161,20 @@ AgentRouter 的签到前余额需要有效旧会话才能查询；未提供或�
   {
     "cookies": {"authorization": "Bearer your_second_token"},
     "api_user": "23456"
+  }
+]
+```
+
+### AnyRouter 刷新 Cookie 配置
+
+`new_api_refresh` 放在账号顶层，`cookies` 可以省略。`api_user` 仍用于核对刷新令牌所属账号。
+
+```json
+[
+  {
+    "name": "AnyRouter 主账号",
+    "new_api_refresh": "refresh_cookie_value",
+    "api_user": "12345"
   }
 ]
 ```
